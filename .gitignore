@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.env*
+private/
+*.dpapi
+*.zip
+*.exe
+*.log
+*.pem
+*.key
+.DS_Store
+Thumbs.db

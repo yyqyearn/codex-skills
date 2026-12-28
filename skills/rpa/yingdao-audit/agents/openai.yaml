@@ -1,0 +1,4 @@
+interface:
+  display_name: "影刀应用审查与优化"
+  short_description: "检查影刀应用，默认自行修复有把握的问题，复核、保存并退出应用"
+  default_prompt: "使用 $yingdao-audit 检查影刀应用【应用名称】，自行修复有把握的问题，复核后保存并退出应用，简评设计并给出具体建议。"
