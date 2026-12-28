@@ -5,17 +5,18 @@
 已在 Windows、PowerShell 7 和 Python 3.13 验证。换机时检查已登录的影刀客户端、`pwsh`、`python`、影刀自带的 `shadowbot.shell-cli.exe` 和第三方 `xbot-cli.exe`。可用环境变量 `XBOT_CLI` 指向独立版 EXE，也可使用工作区 tools 目录或 PATH 中的命令，使用当前加载的 SKILL.md 所在目录定位脚本。迁移包不含客户端或 CLI。缺少第三方 CLI 时可从 [xbot-cli 的发布页](https://github.com/wn0x00/xbot-cli/releases/tag/v0.14.0) 获取 Windows x64 独立版。已核验的 0.14.0 EXE SHA-256 为 `3CF9FA185FF7253A5145EEF2F8CC3616623D712673FDB0D96DE64BA3742808AA`。其他版本按其发布来源单独核实，不运行来历不明的同名文件。命令与字段以本机帮助为准。
 
 ```powershell
-# 将 $skillDir 设为当前加载的 SKILL.md 所在目录。按实际安装位置选取并核验 $xb。
+# $skillDir 取当前加载的 SKILL.md 所在目录，允许放在任意盘符。
 $tool = Join-Path $skillDir 'scripts/audit.py'
 $candidates = @(
-  (Join-Path $PWD 'tools/xbot-cli/xbot-cli.exe')
-  (Get-Command xbot-cli.exe -CommandType Application -ErrorAction SilentlyContinue).Source
   $env:XBOT_CLI
+  (Join-Path $PWD 'tools/xbot-cli/xbot-cli.exe')
+  (Get-Command xbot-cli.exe -CommandType Application -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+  (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodexTools/xbot-cli/xbot-cli.exe')
 )
 $xb = $candidates | Where-Object {
   $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) -and
   (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash -eq '3CF9FA185FF7253A5145EEF2F8CC3616623D712673FDB0D96DE64BA3742808AA'
-} | Select-Object -First 1
+} | ForEach-Object { (Get-Item -LiteralPath $_).FullName } | Select-Object -First 1
 if (-not $xb) { throw '请定位并核验本机 xbot-cli.exe 后继续' }
 shadowbot.shell-cli.exe system health
 & $xb version

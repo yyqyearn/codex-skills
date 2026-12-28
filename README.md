@@ -36,9 +36,33 @@ python manage.py list
 python manage.py sync yingdao-audit
 ```
 
-确认差异后运行 `python manage.py sync yingdao-audit --apply`。该命令会用仓库内的整个 Skill 目录替换同名安装，旧版保存在 `$CODEX_HOME/skill-backups/<名称>/<时间>`。未设置 `CODEX_HOME` 时使用用户目录下的 `.codex`。首次安装和内容相同时不产生备份。需要恢复时先保留当前目录，再将选定备份还原到 `$CODEX_HOME/skills/<名称>`。已安装的副本不会自动上传或更新。
+确认差异后运行 `python manage.py sync yingdao-audit --apply`。该命令会用仓库内的整个 Skill 目录替换同名安装，旧版保存在 `$CODEX_HOME/skill-backups/<名称>/<时间>`。未设置 `CODEX_HOME` 时使用用户目录下的 `.codex`。首次安装和内容相同时不产生备份。需要恢复时先保留当前目录，再将选定备份还原到 `$CODEX_HOME/skills/<名称>`。
 
 如果本机 Skill 有需要保留的独立修改，先把差异合并到仓库并测试。确认来源可靠后再安装。脚本仅操作本机文件，不会自动提交或推送。
+
+## 可选的影刀双向同步
+
+默认关闭。在每台 Windows 电脑上单独设置。只同步已安装的 `yingdao-audit` 与 GitHub 私有仓库 `yyqyearn/codex-skills` 的 `main` 分支，范围限定为 [autosync.py](autosync.py) 中列出的六个文件。新增本地文件不会上传，删除、远端文件清单改变或双方同时修改时会暂停。不要在这六个文件中放凭据或业务数据，脚本只能识别部分敏感内容。保持仓库写权限仅对可信用户开放。
+
+1. 使用 PowerShell 7，确保已安装 Python 3.10+（含 pythonw）和 Git。检查当前用户能否在后台无交互读写该仓库。网页和插件登录不能替代本地 Git 凭据。脚本不会自行申请授权。
+2. 按上文安装 Skill，确认本地与仓库内容一致。全新安装或刚保存文件后等待至少 15 秒。先检查预览，再按需启用。
+
+```powershell
+./sync-task.ps1 Preview
+./sync-task.ps1 Enable
+./sync-task.ps1 Status
+```
+
+启用时只在内容一致时建立基线。任务以当前用户的普通权限每分钟检查一次，在 Codex 运行时拉取更新，打开后通常在下一次检查时同步。即使 Codex 已关闭，六个文件有修改时也会尝试上传。任务需要用户登录 Windows、电脑唤醒且网络可用。网络故障后会重试。已经打开的会话可能需要新建会话才会使用新版规则。
+
+更新前自动备份到 `$CODEX_HOME/skill-backups/yingdao-audit`。上次结果保存在 `$CODEX_HOME/skill-sync/yingdao-audit/status.txt`。发生冲突时先停用任务，保留本地文件并手动合并，确认两端一致后再次启用。仅操作自己的独立 Git 缓存，不改变工作区分支。任务使用启用时复制的工具，工具本身不会自动更新，更新 Python、Git 路径或工具后重新启用即可。
+
+```powershell
+./sync-task.ps1 Disable
+python -B -m unittest test_autosync
+```
+
+这些测试使用临时本地 Git 仓库模拟两台电脑，无需 GitHub 凭据。启用后日常修改请编辑已安装的 Skill。直接在仓库副本中编辑时仍需提交并推送。避免在同步期间用过期的本地仓库副本整目录覆盖已安装的 Skill。
 
 ## 新增分类与维护
 
