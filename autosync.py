@@ -94,16 +94,6 @@ def atomic(path, data):
     os.replace(f.name, path)
 
 
-def needs_sync(sync, active):
-    if active:
-        return True
-    if not sync.baseline.exists():
-        return False
-    return fingerprint(local_files(sync.folder)) != json.loads(
-        sync.baseline.read_text(encoding="utf-8")
-    )
-
-
 class Sync:
     def __init__(self, home, remote=REMOTE, git="git"):
         self.home = home
@@ -248,10 +238,21 @@ class Sync:
         return status + " " + head[:10]
 
 
+def run_daily(sync):
+    """Run even when Codex is closed. Give an in-progress save time to finish."""
+    msg = sync.run()
+    if msg == "pending":
+        time.sleep(16)
+        msg = sync.run()
+        require(msg != "pending", "本地文件仍在编辑中，暂停本次同步")
+    return msg
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scheduled", action="store_true")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scheduled", action="store_true")
+    mode.add_argument(
         "--init", action="store_true", help="仅在本地和远端一致时建立基线"
     )
     parser.add_argument("--git", default="git")
@@ -273,23 +274,7 @@ def main():
             return 0
     rc = 0
     try:
-        if args.scheduled:
-            tasks = subprocess.check_output(
-                [
-                    str(Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"),
-                    "/FI",
-                    "IMAGENAME eq codex.exe",
-                    "/FO",
-                    "CSV",
-                    "/NH",
-                ],
-                creationflags=FLAGS,
-                timeout=12,
-            )
-            active = b'"codex.exe"' in tasks.lower()
-            if not needs_sync(sync, active):
-                return 0
-        msg = sync.run(initialize=args.init)
+        msg = run_daily(sync) if args.scheduled else sync.run(initialize=args.init)
         if args.init and msg == "pending":
             raise ValueError("文件刚修改，请等待 15 秒后再初始化")
     except (ValueError, OSError, subprocess.SubprocessError, SyntaxError) as exc:

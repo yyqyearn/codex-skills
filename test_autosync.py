@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from autosync import NAME, PREFIX, Sync, local_files, needs_sync
+from autosync import NAME, PREFIX, Sync, local_files, run_daily
 
 
 class TwoComputers(unittest.TestCase):
@@ -126,11 +126,25 @@ class TwoComputers(unittest.TestCase):
         self.change(self.b, "in progress")
         self.assertEqual(self.b.run(120), "pending")
 
-    def test_background_trigger(self):
-        self.assertTrue(needs_sync(self.a, True))
-        self.assertFalse(needs_sync(self.a, False))
-        self.change(self.a, "edit while closed")
-        self.assertTrue(needs_sync(self.a, False))
+    def test_daily_without_codex(self):
+        self.change(self.a, "while closed")
+        self.a.run(0)
+        self.assertTrue(run_daily(self.b).startswith("downloaded"))
+        self.assertEqual(local_files(self.b.folder), local_files(self.a.folder))
+
+    def test_daily_pending(self):
+        with (
+            patch("autosync.time.sleep") as sleep,
+            patch.object(self.a, "run", side_effect=["pending", "uploaded"]),
+        ):
+            self.assertEqual(run_daily(self.a), "uploaded")
+            sleep.assert_called_once_with(16)
+        with (
+            patch("autosync.time.sleep"),
+            patch.object(self.a, "run", return_value="pending"),
+            self.assertRaisesRegex(ValueError, "仍在编辑"),
+        ):
+            run_daily(self.a)
 
     def test_first_install_and_only_line_endings(self):
         self.b.baseline.unlink()
