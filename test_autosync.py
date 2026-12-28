@@ -65,40 +65,58 @@ class TwoComputers(unittest.TestCase):
         with (client.folder / key).open("ab") as f:
             f.write(b"\n" + value.encode() + b"\n")
 
-    def test_round_trip_backup_and_scope(self):
+    def publish(self, message):
+        # Simulate a maintainer publishing to an isolated local repository.
+        work = self.root / "maintainer"
+        self.command(self.root, "clone", str(self.remote), str(work))
+        with (work / PREFIX / "SKILL.md").open("ab") as f:
+            f.write(b"\n" + message.encode() + b"\n")
+        self.command(
+            work,
+            "-c",
+            "user.name=Local",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-am",
+            "update",
+        )
+        self.command(work, "push", "origin", "main")
+
+    def test_download_backup_and_scope(self):
         extra = self.a.folder / "private.env"
         extra.write_text("never sync")
-        original = local_files(self.b.folder)
-        self.change(self.a, "change A")
-        self.assertTrue(self.a.run(0).startswith("uploaded"))
-        self.assertTrue(self.b.run(0).startswith("downloaded"))
-        self.assertEqual(local_files(self.b.folder), local_files(self.a.folder))
+        original = local_files(self.a.folder)
+        self.publish("remote update")
+        for client in (self.a, self.b):
+            self.assertTrue(client.run(0).startswith("downloaded"))
+            self.assertTrue(client.run(0).startswith("unchanged"))
+        self.assertEqual(local_files(self.a.folder), local_files(self.b.folder))
         self.assertFalse((self.b.folder / extra.name).exists())
-        backups = list((self.b.home / "skill-backups" / NAME).iterdir())
+        backups = list((self.a.home / "skill-backups" / NAME).iterdir())
         self.assertEqual(local_files(backups[0]), original)
-        self.change(self.b, "change B", "references/review.md")
-        self.assertTrue(self.b.run(0).startswith("uploaded"))
-        self.assertTrue(self.a.run(0).startswith("downloaded"))
-        self.assertTrue(self.a.run(0).startswith("unchanged"))
         self.assertEqual(extra.read_text(), "never sync")
         self.assertEqual(
-            self.command(self.remote, "show", "main:README.md"), b"outside skill"
-        )
-        self.assertEqual(
-            self.command(self.remote, "rev-list", "--count", "main").strip(), b"3"
+            self.command(self.remote, "rev-list", "--count", "main").strip(), b"2"
         )
 
-    def test_concurrent_writers(self):
-        self.change(self.a, "A")
-        self.change(self.b, "B")
-        head, remote = self.b.fetch()
-        self.a.run(0)
-        with self.assertRaisesRegex(ValueError, "push"):
-            self.b.upload(head, local_files(self.b.folder), remote)
+    def test_never_publish_local_edits(self):
+        old = self.a.fetch()
+        self.change(self.a, "private edit")
+        with self.assertRaisesRegex(ValueError, "本地修改"):
+            self.a.run(0)
+        self.assertEqual(self.a.fetch(), old)
+        with self.assertRaisesRegex(ValueError, "禁止"):
+            self.a.git("push")
+        self.assertIn(b"private edit", local_files(self.a.folder)["SKILL.md"])
+
+    def test_conflicting_changes(self):
+        self.change(self.a, "local")
+        self.publish("remote")
         with self.assertRaisesRegex(ValueError, "两端"):
-            self.b.run(0)
-        self.assertTrue((self.b.folder / "SKILL.md").read_bytes().endswith(b"B\n"))
-        self.assertEqual(self.a.fetch()[1], local_files(self.a.folder))
+            self.a.run(0)
+        self.assertIn(b"local", local_files(self.a.folder)["SKILL.md"])
+        self.assertIn(b"remote", self.a.fetch()[1]["SKILL.md"])
 
     def test_offline_retry_and_initial_mismatch(self):
         self.change(self.a, "new")
@@ -109,7 +127,8 @@ class TwoComputers(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "fetch"),
         ):
             self.a.run(0)
-        self.assertTrue(self.a.run(0).startswith("uploaded"))
+        with self.assertRaisesRegex(ValueError, "本地修改"):
+            self.a.run(0)
 
     def test_invalid_and_deleted_files(self):
         self.change(self.a, "if :", "scripts/audit.py")
@@ -127,7 +146,7 @@ class TwoComputers(unittest.TestCase):
         self.assertEqual(self.b.run(120), "pending")
 
     def test_daily_without_codex(self):
-        self.change(self.a, "while closed")
+        self.publish("while closed")
         self.a.run(0)
         self.assertTrue(run_daily(self.b).startswith("downloaded"))
         self.assertEqual(local_files(self.b.folder), local_files(self.a.folder))
@@ -135,9 +154,9 @@ class TwoComputers(unittest.TestCase):
     def test_daily_pending(self):
         with (
             patch("autosync.time.sleep") as sleep,
-            patch.object(self.a, "run", side_effect=["pending", "uploaded"]),
+            patch.object(self.a, "run", side_effect=["pending", "downloaded"]),
         ):
-            self.assertEqual(run_daily(self.a), "uploaded")
+            self.assertEqual(run_daily(self.a), "downloaded")
             sleep.assert_called_once_with(16)
         with (
             patch("autosync.time.sleep"),

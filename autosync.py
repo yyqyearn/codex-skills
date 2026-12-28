@@ -1,4 +1,4 @@
-"""Synchronize only reviewed Yingdao skill files with a private Git repository."""
+"""Download reviewed Yingdao skill updates anonymously. Never upload local edits."""
 
 import argparse
 import ast
@@ -105,7 +105,11 @@ class Sync:
         self.remote = remote
         self.binary = git
 
-    def git(self, *args, data=None):
+    def git(self, *args):
+        require(
+            args[0] in {"init", "fetch", "rev-parse", "ls-tree", "cat-file"},
+            "禁止该 Git 操作",
+        )
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never", GIT_ASKPASS="")
         r = subprocess.run(
@@ -114,20 +118,26 @@ class Sync:
                 "-c",
                 "credential.interactive=false",
                 "-c",
+                "credential.helper=",
+                "-c",
+                "http.extraHeader=",
+                "-c",
+                "http.https://github.com/.extraHeader=",
+                "-c",
                 "core.hooksPath=" + str(self.state / "no-hooks"),
                 "--git-dir=" + str(self.cache),
                 *args,
             ],
             cwd=self.state,
             check=False,
-            input=data if data is not None else b"",
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=65,
             env=env,
             creationflags=FLAGS,
         )
         if r.returncode:
-            raise ValueError("Git " + args[0] + " 失败，检查网络、授权或远端并发修改")
+            raise ValueError("Git " + args[0] + " 失败，请检查网络和公开仓库是否可访问")
         return r.stdout
 
     def fetch(self):
@@ -155,36 +165,6 @@ class Sync:
         require(set(files) == set(FILES), "远端文件缺失，暂停同步")
         validate(files)
         return head, files
-
-    def upload(self, head, local, remote):
-        self.git("read-tree", head)
-        for key, raw in local.items():
-            if remote[key] == raw:
-                continue
-            obj = self.git("hash-object", "-w", "--stdin", data=raw).decode().strip()
-            self.git(
-                "update-index", "--add", "--cacheinfo", "100644", obj, PREFIX + key
-            )
-        tree = self.git("write-tree").decode().strip()
-        commit = (
-            self.git(
-                "-c",
-                "user.name=yyqyearn",
-                "-c",
-                "user.email=7794969+yyqyearn@users.noreply.github.com",
-                "commit-tree",
-                tree,
-                "-p",
-                head,
-                "-m",
-                "同步影刀审查 Skill",
-            )
-            .decode()
-            .strip()
-        )
-        require(local_files(self.folder) == local, "上传前本地内容变化")
-        self.git("push", "--quiet", self.remote, commit + ":refs/heads/main")
-        return commit
 
     def download(self, local, remote):
         backup = (
@@ -225,8 +205,7 @@ class Sync:
         if local != remote:
             require(before and not initialize, "初次同步两端不同，请先核对并对齐")
             if fingerprint(remote) == before:
-                head = self.upload(head, local, remote)
-                status = "uploaded"
+                raise ValueError("检测到本地修改，已保留原文，未上传或覆盖")
             elif fingerprint(local) == before:
                 self.download(local, remote)
                 status = "downloaded"
@@ -271,7 +250,7 @@ def main():
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return 0
+            return 1 if args.init else 0
     rc = 0
     try:
         msg = run_daily(sync) if args.scheduled else sync.run(initialize=args.init)
