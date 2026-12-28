@@ -8,7 +8,41 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from autosync import NAME, PREFIX, Sync, local_files, run_daily
+from autosync import (
+    NAME,
+    PREFIX,
+    REMOTE,
+    Sync,
+    apply_system_proxy,
+    local_files,
+    run_daily,
+)
+
+
+class ProxyTests(unittest.TestCase):
+    def test_scheduled_proxy(self):
+        proxy = "http://localhost:10000"
+        with (
+            patch("autosync.getproxies", return_value={"https": proxy}),
+            patch("autosync.proxy_bypass", return_value=False),
+        ):
+            env = {}
+            apply_system_proxy(env, REMOTE)
+            self.assertEqual(env["HTTPS_PROXY"], proxy)
+            env["HTTPS_PROXY"] = "custom"
+            apply_system_proxy(env, REMOTE)
+            self.assertEqual(env["HTTPS_PROXY"], "custom")
+
+    def test_skip_bypassed_hosts(self):
+        with (
+            patch(
+                "autosync.getproxies", return_value={"https": "http://localhost:10000"}
+            ),
+            patch("autosync.proxy_bypass", return_value=True),
+        ):
+            env = {}
+            apply_system_proxy(env, REMOTE)
+            self.assertFalse(env)
 
 
 class TwoComputers(unittest.TestCase):

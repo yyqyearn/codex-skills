@@ -13,6 +13,8 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 NAME = "yingdao-audit"
 PREFIX = "skills/rpa/" + NAME + "/"
@@ -94,6 +96,18 @@ def atomic(path, data):
     os.replace(f.name, path)
 
 
+def apply_system_proxy(env, remote):
+    """Scheduled tasks may not inherit the terminal's Windows proxy settings."""
+    if remote != REMOTE or env.get("HTTPS_PROXY") or env.get("ALL_PROXY"):
+        return
+    proxy = getproxies().get("https")
+    if not proxy or proxy_bypass("github.com"):
+        return
+    url = urlsplit(proxy)
+    if url.scheme in ("http", "https") and url.hostname and url.username is None:
+        env["HTTPS_PROXY"] = proxy
+
+
 class Sync:
     def __init__(self, home, remote=REMOTE, git="git"):
         self.home = home
@@ -112,6 +126,8 @@ class Sync:
         )
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never", GIT_ASKPASS="")
+        if os.name == "nt" and args[0] == "fetch":
+            apply_system_proxy(env, self.remote)
         r = subprocess.run(
             [
                 self.binary,
