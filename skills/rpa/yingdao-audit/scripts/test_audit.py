@@ -2,9 +2,177 @@
 
 import ast
 import copy
+import io
+import json
+import os
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import audit as a
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=tmp.name))
+        self.enterContext(
+            patch.object(a, "protect", side_effect=lambda b, decrypt=False: b[::-1])
+        )
+        self.app = str(uuid4())
+        self.users = self.home / "ShadowBot" / "users"
+        self.robot = self.users / "1" / "apps" / self.app / "xbot_robot"
+        (self.robot / ".dev").mkdir(parents=True)
+        (self.robot / "package.json").write_text(json.dumps({"uuid": self.app}))
+        self.source = self.robot / ".dev" / "main.flow.json"
+        self.source.write_bytes(b"{}")
+        self.runtime = self.robot / "main.pybx"
+        self.runtime.write_bytes(b"compiled")
+        self.sig = self.robot / "package.sigstore"
+        self.sig.write_bytes(b"marker")
+        os.utime(self.runtime, (1000000000, 1000000000))
+        os.utime(self.sig, (1000000010, 1000000010))
+        self.backup = self.home / "before.dpapi"
+
+    def command(self, *args):
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["audit.py", *args]), redirect_stdout(output):
+            status = a.main()
+        return status, [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_offline_stops_at_first_warning_without_cli_or_paths(self):
+        os.utime(self.runtime, (1000000020, 1000000020))
+        with patch.object(a, "cli_reader") as cli:
+            status, results = self.command("--preflight", self.app, str(uuid4()))
+        cli.assert_not_called()
+        self.assertEqual((status, len(results)), (3, 1))
+        self.assertTrue(results[0]["stop_batch"])
+        self.assertIn("newer", results[0]["reason"])
+        self.assertNotIn(self.app, str(results))
+        self.assertNotIn(str(self.home), str(results))
+
+    def test_missing_empty_or_ambiguous_cache(self):
+        self.assertEqual(self.command("--preflight", str(uuid4()))[0], 3)
+        self.sig.write_bytes(b"")
+        self.assertEqual(self.command("--preflight", self.app)[0], 3)
+        self.sig.unlink()
+        self.assertEqual(self.command("--preflight", self.app)[0], 3)
+        (self.users / "2" / "apps" / self.app).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            a.preflight(self.app)
+
+    def test_wrong_package_or_missing_runtime(self):
+        self.runtime.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing runtime"):
+            a.preflight(self.app)
+        (self.robot / "package.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "UUID"):
+            a.preflight(self.app)
+
+    def test_backup_checked_before_any_studio_call(self):
+        call = Mock()
+        self.assertEqual(
+            self.command("--preflight", self.app, "--backup", str(self.backup))[0], 0
+        )
+        self.assertEqual(
+            self.command("--preflight", self.app, "--guard", str(self.backup))[0], 0
+        )
+        with self.assertRaises(FileExistsError):
+            a.preflight(self.app, backup=self.backup)
+        with self.assertRaises(ValueError):
+            a.preflight(self.app, backup=self.robot / "unsafe")
+        self.source.write_bytes(b"[]")
+        with self.assertRaisesRegex(ValueError, "differ"):
+            a.capture(call, self.app, self.backup)
+        call.assert_not_called()
+
+    def test_live_requires_backup_and_known_clean_editor(self):
+        with self.assertRaisesRegex(ValueError, "--guard"):
+            self.command("--app-id", self.app, "--cli", str(self.home / "xbot-cli.exe"))
+        a.preflight(self.app, backup=self.backup)
+        for pending in (True, None):
+            call = Mock(
+                return_value={
+                    "app": {"app_id": self.app, "has_unsaved_changes": pending}
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "edits"):
+                a.capture(call, self.app, self.backup)
+            call.assert_called_once_with("app", "current")
+
+    def studio(self, *args):
+        return {
+            ("app", "current"): {
+                "app": {"app_id": self.app, "has_unsaved_changes": False}
+            },
+            ("flow", "list"): {
+                "flows": [{"flow_id": "main", "is_main": True, "parameter_count": 0}]
+            },
+            ("flow", "get"): {
+                "flow_id": "main",
+                "offset": 1,
+                "total_lines": 1,
+                "returned_lines": 1,
+                "content": "pass",
+            },
+            ("flow", "params"): {"flow_id": "main", "items": []},
+            ("flow", "check"): {"executed": False, "static_errors": []},
+        }[args[:2]]
+
+    def test_corrupt_backup_stops_before_cli(self):
+        self.backup.write_bytes(b"truncated")
+        call = Mock()
+        with self.assertRaises(a.zipfile.BadZipFile):
+            a.capture(call, self.app, self.backup)
+        call.assert_not_called()
+
+    def test_nonzero_cli_exit_cannot_claim_success(self):
+        exe = self.home / "xbot-cli.exe"
+        exe.touch()
+        result = Mock(returncode=1, stdout=b'{"ok":true,"data":{}}')
+        with (
+            patch.object(a.subprocess, "run", return_value=result),
+            self.assertRaisesRegex(ValueError, "CLI failed"),
+        ):
+            a.cli_reader(exe, self.app)("app", "current")
+
+    def test_first_runtime_rewrite_stops_further_reads(self):
+        a.preflight(self.app, backup=self.backup)
+        calls = []
+
+        def rewrite(*args):
+            calls.append(args[:2])
+            if args[:2] == ("flow", "get"):
+                self.runtime.write_bytes(b"changed")
+            return self.studio(*args)
+
+        with self.assertRaisesRegex(ValueError, "newer"):
+            a.capture(rewrite, self.app, self.backup)
+        self.assertEqual(calls, [("app", "current"), ("flow", "list"), ("flow", "get")])
+
+    def test_even_failed_scan_checks_for_same_size_changes(self):
+        a.preflight(self.app, backup=self.backup)
+
+        def failed(*args):
+            self.source.write_bytes(b"[]")
+            raise TimeoutError
+
+        with self.assertRaisesRegex(ValueError, "differ"):
+            a.capture(failed, self.app, self.backup)
+
+    def test_unchanged_live_capture_and_offline_snapshot(self):
+        a.preflight(self.app, backup=self.backup)
+        data = a.capture(self.studio, self.app, self.backup)
+        self.assertEqual(data["flows"]["main"]["source"], "pass")
+        snapshot = self.home / "source.dpapi"
+        a.save(snapshot, data)
+        self.assertEqual(a.load(snapshot), data)
 
 
 class ReviewTests(unittest.TestCase):
@@ -147,7 +315,7 @@ xbot_visual.process.run(process='other',inputs={'错别字':v},outputs=['旧字�
         with self.assertRaises(ValueError):
             a.read_source(lambda *args: dict(page(*args), offset=1), "f")
         with self.assertRaises(ValueError):
-            a.capture(lambda *args: {"app": {"app_id": "wrong"}}, "intended")
+            a._capture_flows(lambda *args: {"app": {"app_id": "wrong"}}, "intended")
 
 
 if __name__ == "__main__":

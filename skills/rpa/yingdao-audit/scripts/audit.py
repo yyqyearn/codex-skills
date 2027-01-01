@@ -1,16 +1,20 @@
-"""Read-only ShadowBot 6.4 review helpers. Never run application code."""
+"""Offline checks and guarded Studio review. Never run application code."""
 
 import argparse
 import ast
 import builtins
 import dis
+import io
 import json
+import os
 import re
 import subprocess
 import sys
 import types
+import zipfile
 import zlib
 from pathlib import Path
+from uuid import UUID
 
 FORMAT = "yingdao-review/1"
 
@@ -51,15 +55,131 @@ def load(path):
     return data
 
 
-def save(path, data):
-    payload = zlib.compress(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+def write_private(path, payload):
     blob = protect(payload)
     require(protect(blob, True) == payload, "Snapshot verification failed")
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("xb") as f:
         f.write(blob)
-    require(load(target) == data, "Snapshot readback failed")
+    require(protect(target.read_bytes(), True) == payload, "File readback failed")
+
+
+def save(path, data):
+    payload = zlib.compress(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    write_private(path, payload)
+
+
+def plain(path):
+    info = path.lstat()
+    require(
+        not path.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400,
+        "Linked cache path. Stop batch.",
+    )
+    return info
+
+
+def robot_dir(app_id):
+    require(str(UUID(app_id)) == app_id.lower(), "Expected canonical application UUID")
+    users = Path(os.environ["LOCALAPPDATA"]) / "ShadowBot" / "users"
+    plain(users)
+    matches = []
+    for user in users.iterdir():
+        if not user.name.isdecimal():
+            continue
+        plain(user)
+        apps = user / "apps"
+        if not apps.exists():
+            continue
+        plain(apps)
+        folder = apps / app_id
+        if folder.exists():
+            plain(folder)
+            matches.append(folder / "xbot_robot")
+    require(len(matches) == 1, "Missing or ambiguous local application. Stop batch.")
+    root = matches[0]
+    plain(root)
+    package = root / "package.json"
+    plain(package)
+    meta = json.loads(package.read_text(encoding="utf-8-sig"))
+    require(isinstance(meta, dict) and meta.get("uuid") == app_id, "Wrong package UUID")
+    return root
+
+
+def runtime_state(root):
+    # Timestamps are warning signals only. Only Studio can validate its package.
+    files = [root / "package.sigstore", *sorted(root.glob("*.pybx"))]
+    require(len(files) > 1, "Missing runtime files. Stop batch.")
+    state = {}
+    for path in files:
+        info = plain(path)
+        require(path.is_file() and info.st_size, "Missing or empty runtime/signature")
+        state[path.name] = (info.st_size, info.st_mtime_ns)
+    signed = state["package.sigstore"][1]
+    require(
+        all(stamp <= signed for _, stamp in state.values()),
+        "Runtime newer than package.sigstore. Stop batch.",
+    )
+    return state
+
+
+def robot_files(root):
+    for path in root.iterdir():
+        plain(path)
+        if path.is_dir():
+            yield from robot_files(path)
+        else:
+            require(path.is_file(), "Unexpected cache entry")
+            yield path
+
+
+def verify_robot(root, payload):
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        names = {p.relative_to(root).as_posix() for p in robot_files(root)}
+        require(
+            sorted(names) == sorted(archive.namelist())
+            and all(archive.read(n) == (root / n).read_bytes() for n in names),
+            "Local files differ from backup. Stop batch.",
+        )
+
+
+def preflight(app_id, backup=None, guard=None):
+    root = robot_dir(app_id)
+    state = runtime_state(root)
+    if backup:
+        require(
+            not backup.resolve().is_relative_to(root.parent.resolve()),
+            "Keep backups outside the application",
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in robot_files(root):
+                archive.write(path, path.relative_to(root).as_posix())
+        write_private(backup, buf.getvalue())
+        guard = backup
+    if guard:
+        verify_robot(root, protect(guard.read_bytes(), True))
+        require(runtime_state(root) == state, "Runtime changed during verification")
+    return len(state) - 1
+
+
+def capture(call, app_id, guard):
+    root = robot_dir(app_id)
+    state = runtime_state(root)
+    payload = protect(guard.read_bytes(), True)
+    verify_robot(root, payload)
+
+    def checked(*args):
+        result = call(*args)
+        require(runtime_state(root) == state, "Runtime changed. Stop batch.")
+        return result
+
+    try:
+        return _capture_flows(checked, app_id)
+    finally:
+        require(robot_dir(app_id) == root, "Local application changed")
+        require(runtime_state(root) == state, "Runtime changed. Stop batch.")
+        verify_robot(root, payload)
 
 
 def cli_reader(exe, app_id):
@@ -88,7 +208,7 @@ def cli_reader(exe, app_id):
             timeout=75,
         )
         r = json.loads(p.stdout or p.stderr)
-        if not r.get("ok"):
+        if p.returncode or r.get("ok") is not True:
             code = (r.get("error") or {}).get("code", "CLI error")
             if not (
                 args[:2] == ("flow", "check")
@@ -135,7 +255,7 @@ def read_source(call, n):
     return "".join(pages)
 
 
-def capture(call, app_id):
+def _capture_flows(call, app_id):
     def current():
         app = call("app", "current")["app"]
         require(app["app_id"] == app_id, "Unexpected Studio application")
@@ -175,6 +295,7 @@ def capture(call, app_id):
         return dict(meta, source=source, params=param["items"])
 
     pending = current()
+    require(pending is False, "Pending or unknown edits. Stop batch.")
     rows = listing()
     flows = {n: fetch(n, meta) for n, meta in rows.items()}
     entry = next((n for n, f in rows.items() if f["is_main"]), next(iter(rows)))
@@ -568,6 +689,13 @@ def main():
     src = arg.add_mutually_exclusive_group(required=True)
     src.add_argument("--app-id", help="Already open Studio application ID")
     src.add_argument("--offline", type=Path, help="Read a prior DPAPI review snapshot")
+    src.add_argument(
+        "--preflight", nargs="+", metavar="UUID", help="Offline cache triage"
+    )
+    arg.add_argument(
+        "--backup", type=Path, help="New DPAPI xbot_robot ZIP before opening"
+    )
+    arg.add_argument("--guard", type=Path, help="Compare with a verified robot backup")
     arg.add_argument("--cli", type=Path, help="Absolute path to trusted xbot-cli.exe")
     arg.add_argument(
         "--snapshot", type=Path, help="Create a new encrypted file, never overwrite"
@@ -591,13 +719,63 @@ def main():
         help="Keep a business flow in scope (repeatable)",
     )
     ns = arg.parse_args()
+    if ns.preflight:
+        require(
+            not (
+                ns.cli
+                or ns.snapshot
+                or ns.baseline
+                or ns.include_tests
+                or ns.test_flow
+                or ns.business_flow
+            ),
+            "Preflight is offline cache triage only",
+        )
+        require(
+            not (ns.backup and ns.guard)
+            and (len(ns.preflight) == 1 or not (ns.backup or ns.guard)),
+            "Use --backup or --guard with one UUID",
+        )
+        for index, app_id in enumerate(ns.preflight, 1):
+            try:
+                count = preflight(app_id, ns.backup, ns.guard)
+            except (
+                ValueError,
+                KeyError,
+                OSError,
+                zipfile.BadZipFile,
+                subprocess.SubprocessError,
+            ) as exc:
+                reason = str(exc) if type(exc) == ValueError else type(exc).__name__
+                print(
+                    json.dumps({"index": index, "stop_batch": True, "reason": reason})
+                )
+                return 3
+            print(
+                json.dumps(
+                    {"index": index, "runtime_files": count, "stop_batch": False}
+                )
+            )
+        return 0
+    require(not ns.backup, "Use --backup with --preflight before opening Studio")
     if ns.offline:
-        require(not ns.cli and not ns.snapshot, "--offline cannot capture live data")
+        require(
+            not (ns.cli or ns.snapshot or ns.guard),
+            "--offline cannot capture live data",
+        )
         data = load(ns.offline)
     else:
         require(ns.cli and ns.cli.is_absolute(), "Provide --cli with an absolute path")
-        require(not ns.app_id.startswith("-"), "Invalid app ID")
-        data = capture(cli_reader(ns.cli, ns.app_id), ns.app_id)
+        require(ns.guard, "Live reads require --guard from --preflight --backup")
+        if ns.snapshot:
+            require(not ns.snapshot.exists(), "Snapshot already exists")
+            require(
+                not ns.snapshot.resolve().is_relative_to(
+                    robot_dir(ns.app_id).parent.resolve()
+                ),
+                "Keep snapshots outside the application",
+            )
+        data = capture(cli_reader(ns.cli, ns.app_id), ns.app_id, ns.guard)
     out = review(
         data,
         include_tests=ns.include_tests,
@@ -627,6 +805,7 @@ if __name__ == "__main__":
         KeyError,
         OSError,
         TypeError,
+        zipfile.BadZipFile,
         subprocess.SubprocessError,
     ) as exc:
         print(
